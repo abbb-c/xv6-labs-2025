@@ -57,9 +57,51 @@ main(int argc, char *argv[])
   exit(0);
 }
 
-void
-memdump(char *fmt, char *data)
-{
-  // Your code here.
 
+void memdump(char *fmt, char *data) {
+    char *p = fmt;
+    while (*p) {
+        switch (*p) {
+            case 'i': {   // 4 字节 → 32 位有符号整数，十进制
+                int val = *(int *)data;
+                printf("%d\n", val);
+                data += 4;
+                break;
+            }
+            case 'p': {   // 8 字节 → 64 位无符号整数，十六进制
+                // 在 xv6（RISC-V 64）中，unsigned long 是 64 位
+                unsigned long val = *(unsigned long *)data;
+                printf("%lx\n", val);
+                data += 8;
+                break;
+            }
+            case 'h': {   // 2 字节 → 16 位有符号整数，十进制
+                short val = *(short *)data;
+                printf("%d\n", val);
+                data += 2;
+                break;
+            }
+            case 'c': {   // 1 字节 → ASCII 字符
+                char c = *data;
+                printf("%c\n", c);
+                data += 1;
+                break;
+            }
+            case 's': {   // 8 字节 → 字符串指针 → 打印字符串
+                char *str = *(char **)data;
+                printf("%s\n", str);
+                data += 8;
+                break;
+            }
+            case 'S': {   // 剩余全部数据 → 以 '\0' 结尾的字符串
+                printf("%s\n", data);
+                // 打印后，剩余数据已用完，直接返回
+                return;
+            }
+            default:
+                // 未知格式字符：忽略（或可跳过）
+                break;
+        }
+        p++;
+    }
 }
