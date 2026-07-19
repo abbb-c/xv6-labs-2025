@@ -101,6 +101,7 @@ extern uint64 sys_unlink(void);
 extern uint64 sys_link(void);
 extern uint64 sys_mkdir(void);
 extern uint64 sys_close(void);
+extern uint64 sys_interpose(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -126,6 +127,8 @@ static uint64 (*syscalls[])(void) = {
 [SYS_link]    sys_link,
 [SYS_mkdir]   sys_mkdir,
 [SYS_close]   sys_close,
+[SYS_interpose] sys_interpose,
+
 };
 
 void
@@ -135,6 +138,28 @@ syscall(void)
   struct proc *p = myproc();
 
   num = p->trapframe->a7;
+    // 检查当前系统调用是否被掩码屏蔽
+  if(p->syscall_mask & (1 << num)) {
+    int allowed = 0;
+
+    // open 和 exec 特殊处理：路径匹配白名单则放行
+    if(num == SYS_open || num == SYS_exec) {
+      char path[MAXPATH];
+      // open/exec 的第一个参数都是路径，对应第 0 个参数
+      if(argstr(0, path, MAXPATH) >= 0) {
+        if(strncmp(path, p->allowed_path,MAXPATH) == 0) {
+          allowed = 1;
+        }
+      }
+    }
+
+    if(!allowed) {
+      p->trapframe->a0 = -1;
+      return;
+    }
+  }
+
+
   if(num > 0 && num < NELEM(syscalls) && syscalls[num]) {
     // Use num to lookup the system call function for num, call it,
     // and store its return value in p->trapframe->a0

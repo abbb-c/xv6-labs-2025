@@ -299,6 +299,9 @@ kfork(void)
   np->state = RUNNABLE;
   release(&np->lock);
 
+  np->syscall_mask = p->syscall_mask;
+  safestrcpy(np->allowed_path, p->allowed_path, MAXPATH);
+
   return pid;
 }
 

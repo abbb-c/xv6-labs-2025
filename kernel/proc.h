@@ -104,4 +104,7 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+  int syscall_mask;   // 系统调用屏蔽掩码
+  char allowed_path[MAXPATH];  // 沙箱白名单路径
+
 };

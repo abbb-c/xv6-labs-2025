@@ -1,0 +1,37 @@
+### 问题 1：Looking at the backtrace output, which function called syscall?
+
+答案：
+usertrap 函数（定义在 kernel/trap.c）调用了 syscall。
+用户态执行 ecall 指令触发内核陷入，内核进入 usertrap 处理用户态异常，判断为系统调用后，调用 syscall() 函数进行系统调用分发。
+
+### 问题 2：What is the value of p->trapframe->a7 and what does that value represent?
+
+答案：
+p->trapframe->a7 中存储的是系统调用号（数值以 kernel/syscall.h 定义为准，例如 init 进程第一个系统调用若为 exec，则值为 7）。
+RISC-V 系统调用约定：用户程序在执行 ecall 前，会将目标系统调用的编号存入 a7 寄存器；陷入内核后，所有寄存器状态被保存到进程的 trapframe 中，内核通过读取 a7 来识别当前请求的系统调用。
+
+### 问题 3：What was the previous mode that the CPU was in?
+
+答案：
+CPU 之前处于用户模式（User mode / U-mode）。
+sstatus寄存器的 SPP 位（Supervisor Previous Privilege）记录了陷入前的特权级：SPP=0 代表陷入前为用户模式。系统调用由用户态程序主动触发，因此陷入前一定是用户模式。
+
+### 问题 4：Write down the assembly instruction the kernel is panicing at. Which register corresponds to the variable num?
+
+答案：
+内核 panic 处的汇编指令是：lw a3, 0(zero)
+该指令尝试从虚拟地址 0 处加载一个 32 位整数，寄存器 a3 对应 C 代码中的变量 num。
+
+### 问题 5：Why does the kernel crash?
+
+答案：
+内核崩溃的原因是访问了未映射的虚拟地址 0，触发加载页面故障（Load page fault）。
+
+1. xv6 内核地址空间中，虚拟地址 0 没有对应的页表映射，属于非法内存地址；
+2. panic 输出的 scause=0xd（十进制 13）对应 RISC-V 特权架构中的 Load page fault（加载操作页面错误），正好验证了这是读操作引发的页表访问异常。
+
+### 问题 6：What is the name of the process that was running when the kernel panicked? What is its process id (pid)?
+
+答案：
+进程名为 init，进程 pid 为 1。
+xv6 启动后第一个用户进程是 init，它是第一个触发系统调用的用户进程，因此 panic 发生时正在运行的是 init 进程。
