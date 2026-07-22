@@ -68,17 +68,36 @@ usertrap(void)
     syscall();
   } else if((which_dev = devintr()) != 0){
     // ok
-  } else if((r_scause() == 15 || r_scause() == 13) &&
-            vmfault(p->pagetable, r_stval(), (r_scause() == 13)? 1 : 0) != 0) {
-    // page fault on lazily-allocated page
-  } else {
-    printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
-    printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
+} else if((r_scause() == 15 || r_scause() == 13)) {
+    // 🚨 明确语义：15 代表 Store Page Fault（写缺页），13 代表 Load Page Fault（读缺页）
+    int is_write = (r_scause() == 15);
+
+    // 1. 处理缺页中断 (Page Fault)
+    // 规定 vmfault：返回 0 表示成功解决缺页，返回 -1 表示失败
+    if(vmfault(p->pagetable, r_stval(), is_write) != 0) {
+     // printf("usertrap: vmfault failed! pid=%d scause=0x%lx va=0x%lx epc=0x%lx\n",
+         //    p->pid, r_scause(), r_stval(), r_sepc());
+      setkilled(p);
+    }
+  }
+
+  else {
+    // 2. 处理其他未预期的异常（如 Instruction Access Fault, Illegal Instruction 等）
+    
+    //printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
+   // printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
+    
+    // 🚨 调试点 D：打印崩溃进程的页表结构
+   // printf("--- page table for pid %d ---\n", p->pid);
+    //vmprint(p->pagetable);
+    
     setkilled(p);
   }
 
-  if(killed(p))
+  if(killed(p)) {
+   // printf("DEBUG trap: pid %d is killed, exiting...\n", p->pid); // 👈 增加这行
     kexit(-1);
+  }
 
   // give up the CPU if this is a timer interrupt.
   if(which_dev == 2)

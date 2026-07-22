@@ -1,0 +1,90 @@
+# Task 1: Explanation of print_pgtbl output
+Format: va = virtual address, perm = lower 8 bits of PTE flags
+
+va 0x0, perm 0x5B (binary 01011011)
+Flags: V=1,R=1,W=1,X=0,U=1,A=1,D=0
+Meaning: User read-write data page, valid mapping, has been accessed.
+
+va 0x1000, perm 0x5B (binary 01011011)
+Flags: V=1,R=1,W=1,X=0,U=1,A=1,D=0
+Meaning: User read-write data page, valid mapping, has been accessed.
+
+va 0x2000, perm 0x17 (binary 00010111)
+Flags: V=1,R=1,W=1,X=0,U=1,A=0,D=0
+Meaning: User read-write data page, valid mapping.
+
+va 0x3000, perm 0x07 (binary 00000111)
+Flags: V=1,R=1,W=1,X=0,U=0,A=0,D=0
+Meaning: Read-write page, not accessible from user mode.
+
+va 0x4000, perm 0xD7 (binary 11010111)
+Flags: V=1,R=1,W=1,X=0,U=1,A=1,D=1
+Meaning: User read-write data page, valid mapping, accessed and modified (dirty).
+
+va 0x5000, perm 0x0
+Flags: V=0
+Meaning: Invalid entry, no physical memory mapped to this virtual address.
+
+va 0x6000, perm 0x0
+Flags: V=0
+Meaning: Invalid entry, no mapping.
+
+va 0x7000, perm 0x0
+Flags: V=0
+Meaning: Invalid entry, no mapping.
+
+va 0x8000, perm 0x0
+Flags: V=0
+Meaning: Invalid entry, no mapping.
+
+va 0x9000, perm 0x0
+Flags: V=0
+Meaning: Invalid entry, no mapping.
+
+va 0x3FFFFF6000, perm 0x0
+Flags: V=0
+Meaning: Invalid entry, no mapping.
+
+va 0x3FFFFF7000, perm 0x0
+Flags: V=0
+Meaning: Invalid entry, no mapping.
+
+va 0x3FFFFF8000, perm 0x0
+Flags: V=0
+Meaning: Invalid entry, no mapping.
+
+va 0x3FFFFF9000, perm 0x0
+Flags: V=0
+Meaning: Invalid entry, no mapping.
+
+va 0x3FFFFFA000, perm 0x0
+Flags: V=0
+Meaning: Invalid entry, no mapping.
+
+va 0x3FFFFFB000, perm 0x0
+Flags: V=0
+Meaning: Invalid entry, no mapping.
+
+va 0x3FFFFFC000, perm 0x0
+Flags: V=0
+Meaning: Invalid entry, no mapping.
+
+va 0x3FFFFFD000, perm 0x13 (binary 00010011)
+Flags: V=1,R=1,W=0,X=0,U=1,A=0,D=0
+Meaning: User read-only page.
+
+va 0x3FFFFFE000, perm 0xC7 (binary 11000111)
+Flags: V=1,R=1,W=0,X=1,U=1,A=1,D=1
+Meaning: User read-execute code page, accessed and dirty.
+
+va 0x3FFFFFF000, perm 0x4B (binary 01001011)
+Flags: V=1,R=1,W=0,X=0,U=1,A=1,D=0
+Meaning: User read-only page. This is the shared usyscall page for ugetpid, used in Task2.
+
+# Follow-up question
+Which system calls could work with a shared read-only user page similar to ugetpid?
+System calls that only return static per-process metadata and require no modification of kernel/user state: getppid, getuid, getgid.
+These calls do not modify data, so their result can be placed on a shared read-only page to avoid ecall traps.
+
+# Additional question for Task3
+print_pgtbl only prints leaf L0 page table entries. vmprint traverses the full three-level Sv39 page table, printing intermediate L2, L1 page table nodes in addition to leaf L0 entries.

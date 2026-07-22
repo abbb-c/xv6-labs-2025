@@ -17,6 +17,8 @@ extern char etext[];  // kernel.ld sets this to end of kernel code.
 
 extern char trampoline[]; // trampoline.S
 
+int             map_superpage(pagetable_t, uint64, uint64, int);
+
 // Make a direct-map page table for the kernel.
 pagetable_t
 kvmmake(void)
@@ -98,54 +100,142 @@ walk(pagetable_t pagetable, uint64 va, int alloc)
   if(va >= MAXVA)
     panic("walk");
 
-  for(int level = 2; level > 0; level--) {
+  for(int level = 2; level > 0; level--){
     pte_t *pte = &pagetable[PX(level, va)];
-    if(*pte & PTE_V) {
-      pagetable = (pagetable_t)PTE2PA(*pte);
-#ifdef LAB_PGTBL
-      if(PTE_LEAF(*pte)) {
+
+    if(*pte & PTE_V){
+      // 🚨 必须无条件判断！如果当前层级是个 Leaf PTE（超级页，包含 R/W/X 权限），直接返回该 PTE 指针
+      if((*pte & (PTE_R | PTE_W | PTE_X)) != 0)
         return pte;
-      }
-#endif
+
+      pagetable = (pagetable_t)PTE2PA(*pte);
+
     } else {
-      if(!alloc || (pagetable = (pde_t*)kalloc()) == 0)
+
+      if(!alloc || (pagetable = (pagetable_t)kalloc()) == 0)
         return 0;
+
       memset(pagetable, 0, PGSIZE);
+
       *pte = PA2PTE(pagetable) | PTE_V;
     }
   }
+
   return &pagetable[PX(0, va)];
 }
 
-// Look up a virtual address, return the physical address,
-// or 0 if not mapped.
-// Can only be used to look up user pages.
+
+// walk to level 1 page table entry, no allocation if alloc=0
+pte_t *
+walk_l1(pagetable_t pagetable, uint64 va, int alloc)
+{
+  // 1. 取 Level 2 页表项（最高级页表）
+  pte_t *pte = &pagetable[PX(2, va)];
+
+  if(*pte & PTE_V) {
+    // 如果 Level 2 项有效，拿到 Level 1 页表的物理地址
+    pagetable = (pagetable_t)PTE2PA(*pte);
+  } else {
+    // 如果 Level 2 项无效，且 alloc 为 1，则分配一个新的 Level 1 页表页
+    if(!alloc || (pagetable = (pde_t*)kalloc()) == 0)
+      return 0;
+    memset(pagetable, 0, PGSIZE);
+    *pte = PA2PTE(pagetable) | PTE_V;
+  }
+
+  // 2. 直接返回指向 Level 1 PTE 的指针！到这里就结束了！
+  // 绝对不能继续走 PX(0, va) 找 Level 0！
+  return &pagetable[PX(1, va)];
+}
+
+int
+is_superpage(pte_t *pte)
+{
+  if(pte == 0 || (*pte & PTE_V) == 0)
+    return 0;
+// 必须同时具备 Valid 和 (R | W | X) 权限位
+  if((*pte & PTE_V) && (*pte & (PTE_R | PTE_W | PTE_X)))
+    return 1;
+  return 0;
+}
+
+
 uint64
 walkaddr(pagetable_t pagetable, uint64 va)
 {
-  pte_t *pte;
-  uint64 pa;
-
   if(va >= MAXVA)
     return 0;
 
-  pte = walk(pagetable, va, 0);
-  if(pte == 0)
+  // ---------- L2 ----------
+  pte_t *l2 = &pagetable[PX(2, va)];
+  if((*l2 & PTE_V) == 0)
     return 0;
-  if((*pte & PTE_V) == 0)
+
+  pagetable_t l1tab = (pagetable_t)PTE2PA(*l2);
+
+  // ---------- L1 ----------
+  pte_t *l1 = &l1tab[PX(1, va)];
+  if((*l1 & PTE_V) == 0)
     return 0;
-  if((*pte & PTE_U) == 0)
+
+  // ---------- superpage ----------
+  if(PTE_LEAF(*l1)){
+    if((*l1 & PTE_U) == 0)
+      return 0;
+
+    return PTE2PA(*l1) + (va & MEGAOFFSET);
+  }
+
+  // ---------- L0 ----------
+  pagetable_t l0tab = (pagetable_t)PTE2PA(*l1);
+
+  pte_t *l0 = &l0tab[PX(0, va)];
+
+  if((*l0 & PTE_V) == 0)
     return 0;
-  pa = PTE2PA(*pte);
-  return pa;
+
+  if((*l0 & PTE_U) == 0)
+    return 0;
+
+  return PTE2PA(*l0) + (va & (PGSIZE - 1));
 }
 
+static void
+_vmprint(pagetable_t pt, int level, uint64 baseva)
+{
+  for (int i = 0; i < 512; i++) {
+    pte_t pte = pt[i];
+    if (!(pte & PTE_V))
+      continue;
+
+    // 计算当前条目对应的虚拟地址 (va)
+    uint64 va = baseva | ((uint64)i << (12 + 9 * level));
+
+    // 1. 严格按照要求打印缩进 " .."
+    for (int l = 2; l >= level; l--) {
+      printf(" ..");
+    }
+
+    uint64 pa = PTE2PA(pte);
+
+    // 2. 无论是否叶子节点，都统一打印 va, pte, pa
+    printf("%p: pte %p pa %p\n", (void*)va, (void*)pte, (void*)pa);
+
+    // 3. 若非叶子节点，继续向下递归
+    if ((pte & (PTE_R | PTE_W | PTE_X)) == 0) {
+      _vmprint((pagetable_t)pa, level - 1, va);
+    }
+  }
+}
 
 #if defined(LAB_PGTBL) || defined(SOL_MMAP) || defined(SOL_COW)
+
 void
 vmprint(pagetable_t pagetable) {
-  // your code here
+  printf("page table %p\n", (void*)pagetable);
+  _vmprint(pagetable, 2, 0);
 }
+
 #endif
 
 
@@ -209,106 +299,207 @@ uvmcreate()
   return pagetable;
 }
 
-// Remove npages of mappings starting from va. va must be
-// page-aligned. It's OK if the mappings don't exist.
-// Optionally free the physical memory.
+
+pte_t*
+super_decompose(pte_t *l1_pte, uint64 va)
+{
+  char *mem = kalloc();
+  if(mem == 0)
+    return 0; // 内存不足
+  
+  memset(mem, 0, PGSIZE);
+  pagetable_t l0_pgtbl = (pagetable_t)mem;
+
+  uint64 super_pa = PTE2PA(*l1_pte);
+
+  // -------------------------------------------------------------
+  // 替换掉之前在 vm.c 里的 acquire(&megapool_mgr.lock) 那段代码！
+  // 直接调用我们在 kalloc.c 中封装的函数：
+  super_mark_decomposed(super_pa);
+  // -------------------------------------------------------------
+
+  // 提取权限并填充 L0 页表
+  uint64 pte_rights = *l1_pte & (PTE_R | PTE_W | PTE_X | PTE_U | PTE_V);
+  for(int i = 0; i < 512; i++){
+    uint64 sub_pa = super_pa + ((uint64)i * PGSIZE);
+    l0_pgtbl[i] = PA2PTE(sub_pa) | pte_rights;
+  }
+
+  // 将 L1 设置为目录项 (Non-leaf PTE)
+  *l1_pte = PA2PTE((uint64)l0_pgtbl) | PTE_V;
+
+  sfence_vma(); // 刷新 TLB
+
+  int l0_idx = (va >> 12) & 0x1FF; 
+  return &l0_pgtbl[l0_idx];
+}
+
+// kernel/vm.c
+
 void
 uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free)
 {
   uint64 a;
   pte_t *pte;
-  int sz = PGSIZE;
 
   if((va % PGSIZE) != 0)
     panic("uvmunmap: not aligned");
 
-  for(a = va; a < va + npages*PGSIZE; a += sz){
-    if((pte = walk(pagetable, a, 0)) == 0) // leaf page table entry allocated?
-      continue;
-    if((*pte & PTE_V) == 0)  // has physical page been allocated?
-      continue;
-    sz = PGSIZE;
-    if(PTE_FLAGS(*pte) == PTE_V)
-      panic("uvmunmap: not a leaf");
-    if(do_free){
-      uint64 pa = PTE2PA(*pte);
-      kfree((void*)pa);
+  for(a = va; a < va + npages * PGSIZE; ){
+    // 1. 检查 Level 1 是否是 2MB 超级页
+    pte = walk_l1(pagetable, a, 0);
+    if(pte && (*pte & PTE_V) && ((*pte & (PTE_R | PTE_W | PTE_X)) != 0)){
+      // ✅ 情况 A：完美对齐且覆盖完整 2MB，直接解映射整块大页
+      if((a % MEGASIZE == 0) && (a + MEGASIZE <= va + npages * PGSIZE)){
+        uint64 pa = PTE2PA(*pte);
+        *pte = 0; // 清空 L1 大页表项
+
+        if(do_free){
+          superfree((void*)pa); // 完整归还大页
+        }
+
+        a += MEGASIZE;
+        continue;
+      }
+
+      // 🚨 情况 B：非完整解映射，强制拆解为 512 个 4KB 页表项
+      if(super_decompose(pte, a) == 0){
+        panic("uvmunmap: super_decompose failed");
+      }
+      // 拆解完成后，程序流程自然掉落到下方按 4KB 处理！
     }
-    *pte = 0;
+
+    // 2. 处理普通 4KB 页（或拆解出来的 4KB 页）
+    pte = walk(pagetable, a, 0);
+    if(pte == 0 || (*pte & PTE_V) == 0){
+      a += PGSIZE;
+      continue;
+    }
+
+    if((*pte & (PTE_R | PTE_W | PTE_X)) == 0){
+      a += PGSIZE;
+      continue;
+    }
+
+    uint64 pa = PTE2PA(*pte);
+    *pte = 0; // 清空 L0 页表项
+
+    if(do_free){
+      if(is_megapool_pa(pa)){
+        // 🚨 拆解出的 4KB 页：递减计数，全解映射时自动 superfree
+        super_put_subpage(pa);
+      } else {
+        // 普通动态物理页
+        kfree((void*)pa);
+      }
+    }
+
+    a += PGSIZE;
   }
 }
 
-
-// Allocate PTEs and physical memory to grow process from oldsz to
-// newsz, which need not be page aligned.  Returns new size or 0 on error.
 uint64
 uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm)
 {
   char *mem;
   uint64 a;
-  int sz;
 
   if(newsz < oldsz)
     return oldsz;
 
   oldsz = PGROUNDUP(oldsz);
-  for(a = oldsz; a < newsz; a += sz){
-    sz = PGSIZE;
+  for(a = oldsz; a < newsz; ){
+    // 检查是否符合超级页分配条件 (2MB 对齐且剩余大小 >= 2MB)
+    if((a % MEGASIZE == 0) && (newsz - a >= MEGASIZE)) {
+      mem = superalloc();
+      if(mem != 0){
+        if(map_superpage(pagetable, a, (uint64)mem, PTE_R | PTE_W | PTE_U | xperm) < 0){
+          superfree(mem);
+          uvmdealloc(pagetable, a, oldsz);
+          return 0;
+        }
+        a += MEGASIZE; // 步长推进 2MB
+        continue;
+      }
+      // 🚨 若 superalloc() 返回 0 (超级页池耗尽)，不报错，直接降级走下方 4KB 逻辑
+    }
+
+    // 普通 4KB 页分配逻辑
     mem = kalloc();
     if(mem == 0){
       uvmdealloc(pagetable, a, oldsz);
       return 0;
     }
-#ifndef LAB_SYSCALL
-    memset(mem, 0, sz);
- #endif
-    if(mappages(pagetable, a, sz, (uint64)mem, PTE_R|PTE_U|xperm) != 0){
+    memset(mem, 0, PGSIZE);
+    if(mappages(pagetable, a, PGSIZE, (uint64)mem, PTE_R | PTE_W | PTE_U | xperm) < 0){
       kfree(mem);
       uvmdealloc(pagetable, a, oldsz);
       return 0;
     }
+    a += PGSIZE;
   }
   return newsz;
 }
 
-// Deallocate user pages to bring the process size from oldsz to
-// newsz.  oldsz and newsz need not be page-aligned, nor does newsz
-// need to be less than oldsz.  oldsz can be larger than the actual
-// process size.  Returns the new process size.
 uint64
 uvmdealloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz)
 {
   if(newsz >= oldsz)
     return oldsz;
 
-  if(PGROUNDUP(newsz) < PGROUNDUP(oldsz)){
-    int npages = (PGROUNDUP(oldsz) - PGROUNDUP(newsz)) / PGSIZE;
-    uvmunmap(pagetable, PGROUNDUP(newsz), npages, 1);
+  uint64 split_mega = newsz & ~MEGAOFFSET;
+  if(split_mega != 0 && split_mega < oldsz){
+    pte_t *l1 = walk_l1(pagetable, split_mega, 0);
+    if(l1 && (*l1 & PTE_V) && (*l1 & (PTE_R|PTE_W|PTE_X))){
+      uint64 big_pa = PTE2PA(*l1);
+      int perm = PTE_FLAGS(*l1);
+      // 清空超页PTE
+      *l1 = 0;
+      // 逐4K重建映射
+      for(int i = 0; i < 512; i++){
+        uint64 sub_va = split_mega + i * PGSIZE;
+        uint64 sub_pa = big_pa + i * PGSIZE;
+        if(mappages(pagetable, sub_va, PGSIZE, sub_pa, perm) < 0){
+          panic("uvmdealloc demote mappages fail");
+        }
+      }
+    }
   }
 
+  uint64 end = PGROUNDUP(newsz);
+  uint64 old_end = PGROUNDUP(oldsz);
+  if(end < old_end){
+    uint64 n = (old_end - end) / PGSIZE;
+    uvmunmap(pagetable, end, n, 1);
+  }
   return newsz;
 }
 
-// Recursively free page-table pages.
-// All leaf mappings must already have been removed.
+
+
 void
 freewalk(pagetable_t pagetable)
 {
-  // there are 2^9 = 512 PTEs in a page table.
   for(int i = 0; i < 512; i++){
     pte_t pte = pagetable[i];
-    if((pte & PTE_V) && (pte & (PTE_R|PTE_W|PTE_X)) == 0){
-      // this PTE points to a lower-level page table.
-      uint64 child = PTE2PA(pte);
-      freewalk((pagetable_t)child);
-      pagetable[i] = 0;
-    } else if(pte & PTE_V){
-      // backtrace();
-      panic("freewalk: leaf");
+    
+    if(pte & PTE_V){
+      // 如果仍然存在 Leaf PTE (R/W/X != 0)，说明 uvmunmap 漏扫了，必须 panic 报警！
+      if(pte & (PTE_R | PTE_W | PTE_X)){
+        panic("freewalk: leaf");
+      } 
+      // 递归释放下一层页表 (Directory Entry)
+      else {
+        uint64 child = PTE2PA(pte);
+        freewalk((pagetable_t)child);
+        pagetable[i] = 0;
+      }
     }
   }
+  // 释放当前页表页本身
   kfree((void*)pagetable);
 }
+
 
 // Free user memory pages,
 // then free page-table pages.
@@ -320,42 +511,104 @@ uvmfree(pagetable_t pagetable, uint64 sz)
   freewalk(pagetable);
 }
 
-// Given a parent process's page table, copy
-// its memory into a child's page table.
-// Copies both the page table and the
-// physical memory.
-// returns 0 on success, -1 on failure.
-// frees any allocated pages on failure.
+// 为 new 页表建立 2MB 超级页映射
+int
+map_superpage(pagetable_t pagetable, uint64 va, uint64 pa, int perm)
+{
+  if(va % MEGASIZE != 0 || pa % MEGASIZE != 0)
+    return -1;
+
+  pte_t *pte = walk_l1(pagetable, va, 1); 
+  if(pte == 0)
+    return -1;
+  
+  // 严格检查：只要已经存在 Valid 映射，都不允许覆盖！
+  if(*pte & PTE_V)
+    return -1; 
+
+  // 🚨 修正：严格过滤 perm，只保留 R/W/X/U，防止脏位干扰
+  uint64 valid_perm = perm & (PTE_R | PTE_W | PTE_X | PTE_U);
+
+  *pte = PA2PTE(pa) | valid_perm | PTE_V;
+  return 0;
+}
+
+
 int
 uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
 {
-  pte_t *pte;
-  uint64 pa, i;
-  uint flags;
+  uint64 va;
+  pte_t *l1_pte, *pte;
+  uint64 pa;
+  uint32 flags;
   char *mem;
-  int szinc = PGSIZE;
 
-  for(i = 0; i < sz; i += szinc){
-    if((pte = walk(old, i, 0)) == 0)
-      continue;
-    if((*pte & PTE_V) == 0) {
+  for(va = 0; va < sz; ){
+    l1_pte = walk_l1(old, va, 0);
+
+    // 检查父进程在 L1 是否是大页
+    if(l1_pte && (*l1_pte & PTE_V) && (*l1_pte & (PTE_R | PTE_W | PTE_X))){
+      pa = PTE2PA(*l1_pte);
+      flags = PTE_FLAGS(*l1_pte);
+
+      // 情况 A: 对齐且空间够 2MB，尝试给子进程申请大页
+      if((va % MEGASIZE == 0) && (va + MEGASIZE <= sz)){
+        if((mem = superalloc()) != 0){
+          memmove(mem, (void*)pa, MEGASIZE);
+          if(map_superpage(new, va, (uint64)mem, flags) == 0){
+            va += MEGASIZE; // 成功！步进 2MB
+            continue;
+          }
+          superfree(mem); // 映射失败，释放申请的大页
+        }
+      }
+
+      // 情况 B: 大页池空了，或者不对齐！
+      // 🚨 注意：绝对不要 decompose(l1_pte) 父进程！
+      // 而是逐个 4KB 复制父进程大页里的内容到子进程的 4KB 小页中！
+      if((mem = kalloc()) == 0)
+        goto err;
+      
+      // 计算当前 va 在父进程 2MB 大页中的实际物理偏移
+      uint64 sub_pa = pa + (va % MEGASIZE); 
+      memmove(mem, (void*)sub_pa, PGSIZE);
+
+      if(mappages(new, va, PGSIZE, (uint64)mem, flags) < 0){
+        kfree(mem);
+        goto err;
+      }
+
+      va += PGSIZE; // 降级为 4KB 步进
       continue;
     }
-    szinc = PGSIZE;
+
+    // 普通 4KB 页逻辑...
+    pte = walk(old, va, 0);
+    if(pte == 0 || (*pte & PTE_V) == 0){
+      va += PGSIZE;
+      continue;
+    }
+
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
+
     if((mem = kalloc()) == 0)
       goto err;
-    memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
+
+    memmove(mem, (void*)pa, PGSIZE);
+
+    if(mappages(new, va, PGSIZE, (uint64)mem, flags) < 0){
       kfree(mem);
       goto err;
     }
+
+    va += PGSIZE;
   }
+
   return 0;
 
- err:
-  uvmunmap(new, 0, i / PGSIZE, 1);
+err:
+  uvmunmap(new, 0, va / PGSIZE, 1);
   return -1;
 }
 
@@ -493,28 +746,54 @@ copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max)
 // that was lazily allocated in sys_sbrk().
 // returns 0 if va is invalid or already mapped, or if
 // out of physical memory, and physical address if successful.
-uint64
-vmfault(pagetable_t pagetable, uint64 va, int read)
+int
+vmfault(pagetable_t pagetable, uint64 va, int is_write)
 {
   uint64 mem;
   struct proc *p = myproc();
-  
 
   if (va >= p->sz)
-    return 0;
+    return -1;
+
   va = PGROUNDDOWN(va);
-  if(ismapped(pagetable, va)) {
-    return 0;
+
+  // 🚨 检查 1：优先检查 Level 1 是否已经是 2MB 超级页
+  pte_t *l1_pte = walk_l1(pagetable, va, 0);
+  if (l1_pte && (*l1_pte & PTE_V) && ((*l1_pte & (PTE_R | PTE_W | PTE_X)) != 0)) {
+    // 该地址属于一个 2MB 超级页！
+    if (is_write && !(*l1_pte & PTE_W)) {
+      *l1_pte |= PTE_W;
+      sfence_vma();
+      return 0;
+    }
+    return -1; // 已经是 Valid 大页且不需要/无法补写权限
   }
-  mem = (uint64) kalloc();
-  if(mem == 0)
-    return 0;
-  memset((void *) mem, 0, PGSIZE);
-  if (mappages(p->pagetable, va, PGSIZE, mem, PTE_W|PTE_U|PTE_R) != 0) {
+
+  // 🚨 检查 2：检查标准的 Level 0 4KB 页
+  pte_t *pte = walk(pagetable, va, 0);
+  if (pte != 0 && (*pte & PTE_V)) {
+    if (is_write && !(*pte & PTE_W)) {
+      *pte |= PTE_W;
+      sfence_vma();
+      return 0;
+    }
+    return -1;
+  }
+
+  // 3. 真正的未映射页面：分配 4KB 并映射
+  mem = (uint64)kalloc();
+  if (mem == 0)
+    return -1;
+
+  memset((void *)mem, 0, PGSIZE);
+
+  if (mappages(pagetable, va, PGSIZE, mem, PTE_W | PTE_U | PTE_R | PTE_V) != 0) {
     kfree((void *)mem);
-    return 0;
+    return -1;
   }
-  return mem;
+
+  sfence_vma();
+  return 0;
 }
 
 int

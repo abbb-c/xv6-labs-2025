@@ -63,9 +63,24 @@ void            itrunc(struct inode*);
 void            ireclaim(int);
 
 // kalloc.c
+// 1. 宏定义
+#define MEGA_MAX 8
+
+
+// 2. 函数原型声明
+int   is_megapool_pa(uint64 pa);
+void* superalloc(void);
+void  superfree(void* pa);
+void  super_put_subpage(uint64 pa);
+void  super_mark_decomposed(uint64 super_pa); // 推荐加上这个拆解标记函数
+// 在 kernel/defs.h 中添加：
+void  super_mark_decomposed(uint64 super_pa);
+
 void*           kalloc(void);
 void            kfree(void *);
 void            kinit(void);
+int is_megapool_pa(uint64);
+void            super_put_subpage(uint64 pa);
 
 // log.c
 void            initlog(int, struct superblock*);
@@ -167,6 +182,10 @@ void            uartputc_sync(int);
 int             uartgetc(void);
 
 // vm.c
+
+void* superalloc(void);
+void  superfree(void* pa);
+
 void            kvminit(void);
 void            kvminithart(void);
 void            kvmmap(pagetable_t, uint64, uint64, uint64, int);
@@ -184,7 +203,7 @@ int             copyout(pagetable_t, uint64, char *, uint64);
 int             copyin(pagetable_t, char *, uint64, uint64);
 int             copyinstr(pagetable_t, char *, uint64, uint64);
 int             ismapped(pagetable_t, uint64);
-uint64          vmfault(pagetable_t, uint64, int);
+int          vmfault(pagetable_t, uint64, int);
 #if defined(LAB_PGTBL) || defined(SOL_MMAP)
 void            vmprint(pagetable_t);
 #endif
@@ -239,5 +258,7 @@ int             e1000_transmit(char *, int);
 // net.c
 void            netinit(void);
 void            net_rx(char *buf, int len);
+
+
 
 #endif
