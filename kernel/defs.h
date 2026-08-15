@@ -60,6 +60,11 @@ void*           kalloc(void);
 void            kfree(void *);
 void            kinit(void);
 
+void            incref(uint64);
+int             getref(uint64);
+int             handle_cow(pagetable_t, uint64);
+
+
 // log.c
 void            initlog(int, struct superblock*);
 void            log_write(struct buf*);

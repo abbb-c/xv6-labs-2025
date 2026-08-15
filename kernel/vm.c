@@ -287,38 +287,77 @@ uvmfree(pagetable_t pagetable, uint64 sz)
   freewalk(pagetable);
 }
 
-// Given a parent process's page table, copy
-// its memory into a child's page table.
-// Copies both the page table and the
-// physical memory.
-// returns 0 on success, -1 on failure.
-// frees any allocated pages on failure.
+// 处理写时复制缺页异常
+int
+handle_cow(pagetable_t pagetable, uint64 va)
+{
+  if(va >= MAXVA)
+    return -1;
+
+  va = PGROUNDDOWN(va);
+  pte_t *pte = walk(pagetable, va, 0);
+  if(pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_U) == 0)
+    return -1;
+
+  if((*pte & PTE_COW) == 0)
+    return -1; // 不是COW页面
+
+  uint64 pa = PTE2PA(*pte);
+  uint flags = PTE_FLAGS(*pte);
+
+  // 分配新物理页
+  char *mem = kalloc();
+  if(mem == 0)
+    return -1;
+
+  // 将旧页内容复制到新页
+  memmove(mem, (char*)pa, PGSIZE);
+
+  // 更新页标志：清除COW标记，开启可写权限
+  flags &= ~PTE_COW;
+  flags |= PTE_W;
+  
+  *pte = PA2PTE(mem) | flags;
+
+  // 释放旧物理页（内部会递减引用计数）
+  kfree((void*)pa);
+
+  return 0;
+}
 int
 uvmcopy(pagetable_t old, pagetable_t new, uint64 sz)
 {
   pte_t *pte;
   uint64 pa, i;
   uint flags;
-  char *mem;
 
   for(i = 0; i < sz; i += PGSIZE){
+    // 如果页表项不存在，跳过（支持延迟分配的内存洞）
     if((pte = walk(old, i, 0)) == 0)
-      continue;   // page table entry hasn't been allocated
+      continue;
+    
+    // 如果页面物理上未真正分配（PTE_V 为 0），跳过
     if((*pte & PTE_V) == 0)
-      continue;   // physical page hasn't been allocated
+      continue;
+    
     pa = PTE2PA(*pte);
     flags = PTE_FLAGS(*pte);
-    if((mem = kalloc()) == 0)
-      goto err;
-    memmove(mem, (char*)pa, PGSIZE);
-    if(mappages(new, i, PGSIZE, (uint64)mem, flags) != 0){
-      kfree(mem);
+
+    // 如果页面原本可写，将父子页面都标记为 COW，清除写权限
+    if(flags & PTE_W){
+      flags &= ~PTE_W;
+      flags |= PTE_COW; // 假设你使用 PTE_COW 标记软件保留位
+      *pte = PA2PTE(pa) | flags; // 更新父进程页表项
+    }
+
+    if(mappages(new, i, PGSIZE, (uint64)pa, flags) != 0){
       goto err;
     }
+    incref(pa);
   }
   return 0;
 
- err:
+err:
   uvmunmap(new, 0, i / PGSIZE, 1);
   return -1;
 }
@@ -336,37 +375,40 @@ uvmclear(pagetable_t pagetable, uint64 va)
   *pte &= ~PTE_U;
 }
 
-// Copy from kernel to user.
-// Copy len bytes from src to virtual address dstva in a given page table.
-// Return 0 on success, -1 on error.
 int
 copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len)
 {
-  uint64 n, va0, pa0;
+  uint64 n, va0;
   pte_t *pte;
 
   while(len > 0){
-    va0 = PGROUNDDOWN(dstva);
-    if(va0 >= MAXVA)
+    // Guard against invalid addresses >= MAXVA to prevent walk() panic
+    if(dstva >= MAXVA)
       return -1;
-  
-    pa0 = walkaddr(pagetable, va0);
-    if(pa0 == 0) {
-      if((pa0 = vmfault(pagetable, va0, 0)) == 0) {
+
+    va0 = PGROUNDDOWN(dstva);
+    pte = walk(pagetable, va0, 0);
+    if(pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_U) == 0)
+      return -1;
+
+    // If it's a COW page, handle the page fault to make it writable
+    if(*pte & PTE_COW){
+      if(handle_cow(pagetable, va0) < 0)
         return -1;
-      }
+      pte = walk(pagetable, va0, 0);
+      if(pte == 0 || (*pte & PTE_V) == 0)
+        return -1;
     }
 
-    pte = walk(pagetable, va0, 0);
-    // forbid copyout over read-only user text pages.
+    // If the page is still not writable (e.g., text segment), deny copyout
     if((*pte & PTE_W) == 0)
       return -1;
-      
+
+    uint64 pa0 = PTE2PA(*pte);
     n = PGSIZE - (dstva - va0);
     if(n > len)
       n = len;
     memmove((void *)(pa0 + (dstva - va0)), src, n);
-
     len -= n;
     src += n;
     dstva = va0 + PGSIZE;
