@@ -149,3 +149,24 @@ printfinit(void)
 {
   initlock(&pr.lock, "pr");
 }
+
+// kernel/printf.c
+void
+backtrace(void)
+{
+  uint64 fp = r_fp();
+  uint64 top = PGROUNDDOWN(fp);
+  printf("backtrace:\n");
+  
+  while (fp > 0 && PGROUNDDOWN(fp) == top) {
+    uint64 ra = *((uint64*)(fp - 8));
+    printf("%p\n", (void*)ra);
+    
+    uint64 next_fp = *((uint64*)(fp - 16));
+    // 防止 fp 没有更新或者陷入死循环（内核栈帧指针应该是往高地址回溯的）
+    if (next_fp <= fp || next_fp >= top + PGSIZE) {
+      break;
+    }
+    fp = next_fp;
+  }
+}

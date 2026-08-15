@@ -71,6 +71,9 @@ sys_pause(void)
   argint(0, &n);
   if(n < 0)
     n = 0;
+  // 在这里调用 backtrace()
+  backtrace();
+
   acquire(&tickslock);
   ticks0 = ticks;
   while(ticks - ticks0 < n){
@@ -104,4 +107,33 @@ sys_uptime(void)
   xticks = ticks;
   release(&tickslock);
   return xticks;
+}
+
+uint64
+sys_sigalarm(void)
+{
+  int ticks;
+  uint64 handler;
+  
+  // 直接调用，不进行 < 0 判断
+  argint(0, &ticks);
+  argaddr(1, &handler);
+
+  struct proc *p = myproc();
+  p->interval = ticks;
+  p->handler = (void(*)())handler;
+  p->ticks_passed = 0;
+  return 0;
+}
+
+uint64
+sys_sigreturn(void)
+{
+  struct proc *p = myproc();
+  // 恢复之前备份的 trapframe
+  memmove(p->trapframe, p->alarm_tf, PGSIZE);
+  // 清除重入标志，允许下一次报警触发
+  p->handling_alarm = 0;
+  // 返回原寄存器 a0 的值（或直接返回 0）
+  return p->trapframe->a0;
 }

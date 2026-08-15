@@ -80,9 +80,25 @@ usertrap(void)
   if(killed(p))
     kexit(-1);
 
-  // give up the CPU if this is a timer interrupt.
-  if(which_dev == 2)
+  // 时钟中断处理
+  //
+  if(which_dev == 2) {
+    struct proc *p = myproc();
+    if(p && p->interval > 0 && !p->handling_alarm) {
+      p->ticks_passed++;
+      if(p->ticks_passed >= p->interval) {
+        p->ticks_passed = 0;
+        p->handling_alarm = 1; // 标记正在处理，防止重入
+        
+        // 备份当前的 trapframe，以便 sigreturn 恢复
+        memmove(p->alarm_tf, p->trapframe, PGSIZE);
+        
+        // 修改下一次返回用户空间时的执行地址 (epc) 为用户定义的 handler
+        p->trapframe->epc = (uint64)p->handler;
+      }
+    }
     yield();
+  }
 
   prepare_return();
 

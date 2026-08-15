@@ -104,4 +104,11 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+
+  int interval;                // 触发报警的 tick 间隔
+  void (*handler)();           // 用户态报警处理函数指针
+  int ticks_passed;            // 自上次报警以来经过的 tick 数
+  struct trapframe* alarm_tf;  // 用于备份被中断时的 trapframe
+  int handling_alarm;          // 标志位：防止报警处理函数重入（test2 要求）
+
 };

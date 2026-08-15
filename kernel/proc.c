@@ -125,8 +125,20 @@ found:
   p->pid = allocpid();
   p->state = USED;
 
+  p->interval = 0;
+  p->handler = 0;
+  p->ticks_passed = 0;
+  p->handling_alarm = 0;
+
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
+    freeproc(p);
+    release(&p->lock);
+    return 0;
+  }
+
+  // === 在这里添加：为 alarm_tf 分配一页内存 ===
+  if((p->alarm_tf = (struct trapframe *)kalloc()) == 0){
     freeproc(p);
     release(&p->lock);
     return 0;
@@ -158,8 +170,23 @@ freeproc(struct proc *p)
   if(p->trapframe)
     kfree((void*)p->trapframe);
   p->trapframe = 0;
+
+  // === 在这里添加：释放 alarm_tf 占用的内存 ===
+  if(p->alarm_tf)
+    kfree((void*)p->alarm_tf);
+  p->alarm_tf = 0;
+  // 顺便在这里把其他的 alarm 字段初始化或清零（可选，但好习惯）
+  p->interval = 0;
+  p->handler = 0;
+  p->ticks_passed = 0;
+  p->handling_alarm = 0;
+  
   if(p->pagetable)
     proc_freepagetable(p->pagetable, p->sz);
+  
+  if(p->alarm_tf)
+    kfree((void*)p->alarm_tf);
+
   p->pagetable = 0;
   p->sz = 0;
   p->pid = 0;
