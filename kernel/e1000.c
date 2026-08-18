@@ -18,6 +18,10 @@ static volatile uint32 *regs;
 
 struct spinlock e1000_lock;
 
+//
+static char *tx_bufs[TX_RING_SIZE];
+
+
 // called by pci_init().
 // xregs is the memory address at which the
 // e1000's registers are mapped.
@@ -93,32 +97,72 @@ e1000_init(uint32 *xregs)
 int
 e1000_transmit(char *buf, int len)
 {
-  //
-  // Your code here.
-  //
-  // buf contains an ethernet frame; program it into
-  // the TX descriptor ring so that the e1000 sends it. Stash
-  // a pointer so that it can be freed after send completes.
-  //
-  // return 0 on success.
-  // return -1 on failure (e.g., there is no descriptor available)
-  // so that the caller knows to free buf.
-  //
+  // 1. 获取锁
+  acquire(&e1000_lock);
 
-  
+  // 2. 获取当前尾部索引 TDT
+  uint32 tail = regs[E1000_TDT];
+
+  // 3. 检查环形队列是否满了 (DD 位未设置且长度不为 0)
+  if (!(tx_ring[tail].status & E1000_TXD_STAT_DD) && tx_ring[tail].length != 0) {
+    release(&e1000_lock);
+    return -1;
+  }
+
+  // 4. 关键修复：如果这个描述符槽位之前关联过旧的发送 buf，现在它已经发送完毕了，必须释放它以防内存泄漏！
+  if (tx_bufs[tail] != 0) {
+    kfree(tx_bufs[tail]);
+    tx_bufs[tail] = 0;
+  }
+
+  // 5. 记录当前的 buf，以便下次复用槽位时释放
+  tx_bufs[tail] = buf;
+
+  // 6. 填充当前发送描述符
+  tx_ring[tail].addr = (uint64)buf;
+  tx_ring[tail].length = (uint16)len;
+  tx_ring[tail].cmd = E1000_TXD_CMD_EOP | E1000_TXD_CMD_RS;
+  tx_ring[tail].status = 0;
+
+  // 7. 更新 TDT 寄存器，通知网卡发送
+  regs[E1000_TDT] = (tail + 1) % TX_RING_SIZE;
+
+  release(&e1000_lock);
   return 0;
 }
 
 static void
 e1000_recv(void)
 {
-  //
-  // Your code here.
-  //
-  // Check for packets that have arrived from the e1000
-  // Create and deliver a buf for each packet (using net_rx()).
-  //
+  // 1. 获取当前 RDT 寄存器，计算下一个要检查的描述符索引
+  uint32 tail = regs[E1000_RDT];
+  uint32 idx = (tail + 1) % RX_RING_SIZE;
 
+  // 2. 循环检查是否有新包到达 (DD 位)
+  while (rx_ring[idx].status & E1000_RXD_STAT_DD) {
+    // 获取接收到的数据包地址和长度
+    // 在 e1000_init 中，rx_ring[idx].addr 指向通过 kalloc 分配的内存页
+    char *buf = (char *)rx_ring[idx].addr;
+    uint16 len = rx_ring[idx].length;
+
+    // 将收到的数据包递交给上层网络栈 net_rx
+    net_rx(buf, len);
+
+    // 为网卡重新分配一个新的内存页，以替换刚刚被拿走的 buffer
+    char *new_buf = (char *)kalloc();
+    if (new_buf == 0)
+      panic("e1000_recv: kalloc failed");
+
+    rx_ring[idx].addr = (uint64)new_buf;
+    rx_ring[idx].length = 0;
+    rx_ring[idx].status = 0;
+
+    // 更新 RDT 寄存器
+    regs[E1000_RDT] = idx;
+
+    tail = idx;
+    idx = (tail + 1) % RX_RING_SIZE;
+  }
 }
 
 void
