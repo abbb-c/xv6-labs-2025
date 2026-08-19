@@ -18,15 +18,21 @@ struct run {
   struct run *next;
 };
 
+// 为每个 CPU 定义独立的结构体，包含各自的自旋锁和空闲链表
 struct {
   struct spinlock lock;
   struct run *freelist;
-} kmem;
+} kmem[NCPU];
 
 void
 kinit()
 {
-  initlock(&kmem.lock, "kmem");
+  char name[8];
+  for(int i = 0; i < NCPU; i++) {
+    // 实验要求：所有锁的名字必须以 "kmem" 开头
+    snprintf(name, sizeof(name), "kmem_%d", i);
+    initlock(&kmem[i].lock, name);
+  }
   freerange(end, (void*)PHYSTOP);
 }
 
@@ -56,10 +62,13 @@ kfree(void *pa)
 
   r = (struct run*)pa;
 
-  acquire(&kmem.lock);
-  r->next = kmem.freelist;
-  kmem.freelist = r;
-  release(&kmem.lock);
+  push_off();
+  int cpu = cpuid();
+  acquire(&kmem[cpu].lock);
+  r->next = kmem[cpu].freelist;
+  kmem[cpu].freelist = r;
+  release(&kmem[cpu].lock);
+  pop_off();
 }
 
 // Allocate one 4096-byte page of physical memory.
@@ -70,11 +79,40 @@ kalloc(void)
 {
   struct run *r;
 
-  acquire(&kmem.lock);
-  r = kmem.freelist;
-  if(r)
-    kmem.freelist = r->next;
-  release(&kmem.lock);
+  push_off();
+  int cpu = cpuid();
+  acquire(&kmem[cpu].lock);
+  r = kmem[cpu].freelist;
+  
+  if(r) {
+    kmem[cpu].freelist = r->next;
+    release(&kmem[cpu].lock);
+  } else {
+    // 当前 CPU 的 freelist 为空，释放当前锁后去其他 CPU 窃取
+    // 注意：必须先 release 当前锁，再依次尝试获取其他 CPU 的锁，否则会造成死锁！
+    release(&kmem[cpu].lock);
+
+    int found = 0;
+    for(int i = 0; i < NCPU; i++) {
+      if(i == cpu) continue;
+      acquire(&kmem[i].lock);
+      if(kmem[i].freelist) {
+        r = kmem[i].freelist;
+        kmem[i].freelist = r->next;
+        release(&kmem[i].lock);
+        found = 1;
+        break;
+      }
+      release(&kmem[i].lock);
+    }
+    
+    if(!found) {
+      pop_off();
+      return 0; // 内存确实耗尽了
+    }
+  }
+  
+  pop_off();
 
   if(r)
     memset((char*)r, 5, PGSIZE); // fill with junk
