@@ -47,47 +47,67 @@ fsinit(int dev) {
   ireclaim(dev);
 }
 
-// Zero a block.
-static void
-bzero(int dev, int bno)
-{
-  struct buf *bp;
 
-  bp = bread(dev, bno);
-  memset(bp->data, 0, BSIZE);
-  log_write(bp);
-  brelse(bp);
-}
 
-// Blocks.
-
-// Allocate a zeroed disk block.
-// returns 0 if out of disk space.
 static uint
 balloc(uint dev)
 {
   int b, bi, m;
   struct buf *bp;
+  // 静态提示变量：精确记录下一个可能存在空闲块的位置
+  static uint hint_b = 0;
+  static int hint_bi = 0;
 
   bp = 0;
-  for(b = 0; b < sb.size; b += BPB){
+  // 1. 从 hint_b 开始向后扫描到文件系统末尾
+  for(b = hint_b; b < sb.size; b += BPB){
     bp = bread(dev, BBLOCK(b, sb));
-    for(bi = 0; bi < BPB && b + bi < sb.size; bi++){
+    for(bi = (b == hint_b ? hint_bi : 0); bi < BPB && b + bi < sb.size; bi++){
       m = 1 << (bi % 8);
-      if((bp->data[bi/8] & m) == 0){  // Is block free?
-        bp->data[bi/8] |= m;  // Mark block in use.
+      if((bp->data[bi/8] & m) == 0){  // 找到空闲块
+        bp->data[bi/8] |= m;  // 标记为已使用
         log_write(bp);
         brelse(bp);
-        bzero(dev, b + bi);
+        
+        // 更新 hint：如果当前位图块满了，hint_b 直接推进到下一个块
+        hint_b = b;
+        hint_bi = bi + 1;
+        if(hint_bi >= BPB){
+          hint_b = b + BPB;
+          hint_bi = 0;
+        }
         return b + bi;
       }
     }
     brelse(bp);
   }
+
+  // 2. 如果后面找完了，从头（块 0）回绕扫描到 original hint_b
+  for(b = 0; b < hint_b; b += BPB){
+    bp = bread(dev, BBLOCK(b, sb));
+    for(bi = 0; bi < BPB && b + bi < sb.size; bi++){
+      m = 1 << (bi % 8);
+      if((bp->data[bi/8] & m) == 0){
+        bp->data[bi/8] |= m;
+        log_write(bp);
+        brelse(bp);
+        
+        hint_b = b;
+        hint_bi = bi + 1;
+        if(hint_bi >= BPB){
+          hint_b = b + BPB;
+          hint_bi = 0;
+        }
+        return b + bi;
+      }
+    }
+    brelse(bp);
+  }
+
   printf("balloc: out of blocks\n");
   return 0;
 }
-
+ 
 // Free a disk block.
 static void
 bfree(int dev, uint b)
@@ -408,34 +428,62 @@ bmap(struct inode *ip, uint bn)
   uint addr, *a;
   struct buf *bp;
 
+  // 1. Direct blocks (0 ~ 10)
   if(bn < NDIRECT){
-    if((addr = ip->addrs[bn]) == 0){
-      addr = balloc(ip->dev);
-      if(addr == 0)
-        return 0;
-      ip->addrs[bn] = addr;
-    }
-    return addr;
+    if(ip->addrs[bn] == 0)
+      ip->addrs[bn] = balloc(ip->dev);
+    return ip->addrs[bn];
   }
   bn -= NDIRECT;
 
+  // 2. Singly-indirect block (11 ~ 267)
   if(bn < NINDIRECT){
-    // Load indirect block, allocating if necessary.
-    if((addr = ip->addrs[NDIRECT]) == 0){
-      addr = balloc(ip->dev);
-      if(addr == 0)
-        return 0;
-      ip->addrs[NDIRECT] = addr;
-    }
-    bp = bread(ip->dev, addr);
+    if(ip->addrs[NDIRECT] == 0)
+      ip->addrs[NDIRECT] = balloc(ip->dev);
+    
+    bp = bread(ip->dev, ip->addrs[NDIRECT]);
     a = (uint*)bp->data;
-    if((addr = a[bn]) == 0){
-      addr = balloc(ip->dev);
-      if(addr){
-        a[bn] = addr;
-        log_write(bp);
-      }
+    if(a[bn] == 0){
+      a[bn] = balloc(ip->dev);
+      log_write(bp);
     }
+    addr = a[bn];
+    brelse(bp);
+    return addr;
+  }
+  bn -= NINDIRECT;
+
+  // 3. Doubly-indirect block (268 ~ 65802)
+  if(bn < NINDIRECT * NINDIRECT){
+    // Allocate double-indirect root block if needed
+    if(ip->addrs[NDIRECT + 1] == 0)
+      ip->addrs[NDIRECT + 1] = balloc(ip->dev);
+    
+    uint i1 = bn / NINDIRECT;
+    uint i2 = bn % NINDIRECT;
+    
+    // Read double-indirect root block
+    bp = bread(ip->dev, ip->addrs[NDIRECT + 1]);
+    a = (uint*)bp->data;
+    
+    if(a[i1] == 0){
+      a[i1] = balloc(ip->dev);
+      log_write(bp); // Log change to root block
+    }
+    
+    uint indirect_blk = a[i1];
+    brelse(bp);
+    
+    // Read the specific singly-indirect block
+    bp = bread(ip->dev, indirect_blk);
+    a = (uint*)bp->data;
+    
+    if(a[i2] == 0){
+      a[i2] = balloc(ip->dev);
+      log_write(bp); // Log change to singly-indirect block
+    }
+    
+    addr = a[i2];
     brelse(bp);
     return addr;
   }
@@ -449,9 +497,10 @@ void
 itrunc(struct inode *ip)
 {
   int i, j;
-  struct buf *bp;
-  uint *a;
+  struct buf *bp, *bp2;
+  uint *a, *b;
 
+  // 1. 释放直接块
   for(i = 0; i < NDIRECT; i++){
     if(ip->addrs[i]){
       bfree(ip->dev, ip->addrs[i]);
@@ -459,6 +508,7 @@ itrunc(struct inode *ip)
     }
   }
 
+  // 2. 释放一级间接块
   if(ip->addrs[NDIRECT]){
     bp = bread(ip->dev, ip->addrs[NDIRECT]);
     a = (uint*)bp->data;
@@ -469,6 +519,27 @@ itrunc(struct inode *ip)
     brelse(bp);
     bfree(ip->dev, ip->addrs[NDIRECT]);
     ip->addrs[NDIRECT] = 0;
+  }
+
+  // 3. 释放二级间接块
+  if(ip->addrs[NDIRECT + 1]){
+    bp = bread(ip->dev, ip->addrs[NDIRECT + 1]);
+    a = (uint*)bp->data;
+    for(i = 0; i < NINDIRECT; i++){
+      if(a[i]){
+        bp2 = bread(ip->dev, a[i]);
+        b = (uint*)bp2->data;
+        for(j = 0; j < NINDIRECT; j++){
+          if(b[j])
+            bfree(ip->dev, b[j]);
+        }
+        brelse(bp2);
+        bfree(ip->dev, a[i]);
+      }
+    }
+    brelse(bp);
+    bfree(ip->dev, ip->addrs[NDIRECT + 1]);
+    ip->addrs[NDIRECT + 1] = 0;
   }
 
   ip->size = 0;
