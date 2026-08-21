@@ -16,6 +16,10 @@ struct superblock;
 struct rwspinlock;
 #endif
 
+// 在 kernel/defs.h 顶部添加前向声明
+struct vma;
+struct proc;
+
 // bio.c
 void            binit(void);
 struct buf*     bread(uint, uint);
@@ -242,3 +246,10 @@ void            netinit(void);
 void            net_rx(char *buf, int len);
 
 #endif
+
+// sysfile.c
+void            vma_deregister(struct proc* p, struct vma* v);
+//
+int             handle_mmap_fault(uint64 va);
+
+void vma_writeback(struct proc* p, struct vma* v);

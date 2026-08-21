@@ -6,6 +6,8 @@
 #include "proc.h"
 #include "defs.h"
 
+#include "fcntl.h"   // 包含 MAP_SHARED, PROT_READ 等宏定义
+
 struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
@@ -285,6 +287,19 @@ kfork(void)
       np->ofile[i] = filedup(p->ofile[i]);
   np->cwd = idup(p->cwd);
 
+  // === 拷贝父进程的 VMA 到子进程 ===
+// 复制父进程的 VMA 到子进程
+  for(int i = 0; i < NVMA; i++){
+    if(p->vma[i].used){
+      np->vma[i] = p->vma[i];
+      if(np->vma[i].f){
+        np->vma[i].f = filedup(np->vma[i].f); // 增加文件引用计数
+      }
+    } else {
+      np->vma[i].used = 0;
+    }
+  }
+  // ===========================================
   safestrcpy(np->name, p->name, sizeof(p->name));
 
   pid = np->pid;
@@ -327,6 +342,22 @@ kexit(int status)
 
   if(p == initproc)
     panic("init exiting");
+
+   // 在 exit() 中释放并写回所有 VMA
+  for(int i = 0; i < NVMA; i++){
+    if(p->vma[i].used){
+      // 必须在这里调用写回！
+      vma_writeback(p, &p->vma[i]);
+      
+      uvmunmap(p->pagetable, p->vma[i].addr, p->vma[i].len / PGSIZE, 1);
+      
+      if(p->vma[i].f){
+        fileclose(p->vma[i].f);
+        p->vma[i].f = 0;
+      }
+      p->vma[i].used = 0;
+    }
+  }
 
   // Close all open files.
   for(int fd = 0; fd < NOFILE; fd++){

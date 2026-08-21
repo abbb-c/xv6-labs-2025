@@ -18,6 +18,21 @@ struct context {
   uint64 s11;
 };
 
+#define NVMA 16
+
+struct file; // 前向声明，告诉编译器有这个结构体
+
+struct vma {
+  uint64 addr;       // 起始虚拟地址
+  uint64 len;        // 映射长度
+  int prot;          // 权限 (PROT_READ / PROT_WRITE)
+  int flags;         // 标志 (MAP_SHARED / MAP_PRIVATE)
+  struct file* f;    // 对应的文件指针
+  int used;          // 该 VMA 是否被占用
+
+  uint64 offset;
+};
+
 // Per-CPU state.
 struct cpu {
   struct proc *proc;          // The process running on this cpu, or null.
@@ -84,6 +99,8 @@ enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
 // Per-process state
 struct proc {
   struct spinlock lock;
+  //
+  struct vma vma[NVMA];
 
   // p->lock must be held when using these:
   enum procstate state;        // Process state

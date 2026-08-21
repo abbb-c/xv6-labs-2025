@@ -16,6 +16,8 @@
 #include "file.h"
 #include "fcntl.h"
 
+#include "memlayout.h"
+
 // Fetch the nth word-sized system call argument as a file descriptor
 // and return both the descriptor and the corresponding struct file.
 static int
@@ -502,4 +504,326 @@ sys_pipe(void)
     return -1;
   }
   return 0;
+}
+
+//
+void
+vma_writeback(struct proc *p, struct vma *v)
+{
+  if((v->flags & MAP_SHARED) && (v->prot & PROT_WRITE) && v->f){
+    uint64 end = v->addr + v->len;
+
+    begin_op();
+    ilock(v->f->ip);
+
+    for(uint64 va = v->addr; va < end; va += PGSIZE){
+      pte_t *pte = walk(p->pagetable, va, 0);
+
+      if(pte && (*pte & PTE_V)){
+        uint64 pa = PTE2PA(*pte);
+
+        uint64 foff = v->offset + (va - v->addr);
+
+        int n = (end - va < PGSIZE) ?
+                (end - va) :
+                PGSIZE;
+
+        // 不能把 mmap 的写回范围扩展到文件末尾之外
+        if(foff >= v->f->ip->size)
+          continue;
+
+        if(foff + n > v->f->ip->size)
+          n = v->f->ip->size - foff;
+
+        int ret = writei(v->f->ip, 0, pa, foff, n);
+
+        printf("EXIT WRITEBACK: pid=%d, va=%p, foff=%p, n=%d, ret=%d\n",
+               p->pid, (void*)va, (void*)foff, n, ret);
+      }
+    }
+
+    iunlock(v->f->ip);
+    end_op();
+  }
+}
+
+int
+handle_mmap_fault(uint64 va)
+{
+  struct proc *p = myproc();
+  va = PGROUNDDOWN(va);
+
+  printf("DEBUG FAULT triggered for va=0x%lx\n", va);
+
+  struct vma *v = 0;
+  for(int i = 0; i < NVMA; i++){
+    if(p->vma[i].used && va >= p->vma[i].addr && va < p->vma[i].addr + p->vma[i].len){
+      v = &p->vma[i];
+      break;
+    }
+  }
+  if(!v)
+    return -1;
+
+  // 必须加上 v->offset，才是该页在文件中的真实偏移量！
+  uint64 offset = (va - v->addr) + v->offset;
+
+  // 检查该虚拟地址是否已经有对应的 PTE 并且有效
+  pte_t *pte = walk(p->pagetable, va, 0);
+
+  // 如果已经有有效的 PTE 了，说明物理页已经分配并加载过了，直接返回成功（不需要重复读文件）
+  if(pte && (*pte & PTE_V)){
+    return 0;
+  }
+
+  // 没映射过，分配新物理页
+  char *mem = kalloc();
+  if(!mem)
+    return -1;
+  memset(mem, 0, PGSIZE);
+
+  // 从文件读入内容
+  ilock(v->f->ip);
+  int n = readi(v->f->ip, 0, (uint64)mem, offset, PGSIZE);
+  iunlock(v->f->ip);
+
+  if(n < 0){
+    kfree(mem);
+    return -1;
+  }
+
+  // 建立页表映射
+  int perm = PTE_U | PTE_V;
+  if(v->prot & PROT_READ) perm |= PTE_R;
+  if(v->prot & PROT_WRITE) perm |= PTE_W;
+  if(v->prot & PROT_EXEC) perm |= PTE_X;
+
+  if(mappages(p->pagetable, va, PGSIZE, (uint64)mem, perm) != 0){
+    kfree(mem);
+    return -1;
+  }
+
+  return 0;
+}
+
+uint64
+sys_mmap(void)
+{
+  uint64 addr;
+  int len, prot, flags, fd;
+  uint64 offset;
+
+  argaddr(0, &addr);
+  argint(1, &len);
+  argint(2, &prot);
+  argint(3, &flags);
+  argint(4, &fd);
+  argaddr(5, &offset);
+
+  struct file *f;
+  if(argfd(4, &fd, &f) < 0)
+    return 0xffffffffffffffff;
+
+  if(len <= 0)
+    return 0xffffffffffffffff;
+
+  // MAP_SHARED + PROT_WRITE requires a writable file.
+  if(!f->writable && (prot & PROT_WRITE) && (flags & MAP_SHARED))
+    return 0xffffffffffffffff;
+
+  struct proc *p = myproc();
+
+  // Find an unused VMA slot.
+  struct vma *v = 0;
+
+  for(int i = 0; i < NVMA; i++){
+    if(!p->vma[i].used){
+      v = &p->vma[i];
+      memset(v, 0, sizeof(struct vma));
+      break;
+    }
+  }
+
+  if(v == 0)
+    return 0xffffffffffffffff;
+
+  /*
+   * mmap must NOT change p->sz.
+   *
+   * p->sz belongs to the normal user address space managed by
+   * sbrk()/vmfault().  mmap uses a separate region near TRAPFRAME.
+   *
+   * Search downward from TRAPFRAME.
+   */
+  uint64 maplen = PGROUNDUP(len);
+
+  if(maplen == 0 || maplen > TRAPFRAME)
+    return 0xffffffffffffffff;
+
+  uint64 start = TRAPFRAME - maplen;
+
+  while(1){
+    int conflict = 0;
+    uint64 end = start + maplen;
+
+    // Don't overlap normal user memory.
+    if(start < p->sz){
+      return 0xffffffffffffffff;
+    }
+
+    // Don't overlap another VMA.
+    for(int i = 0; i < NVMA; i++){
+      if(!p->vma[i].used)
+        continue;
+
+      uint64 vstart = p->vma[i].addr;
+      uint64 vend = p->vma[i].addr + PGROUNDUP(p->vma[i].len);
+
+      if(start < vend && end > vstart){
+        /*
+         * Move this candidate downward so that it ends
+         * before this VMA.
+         */
+        if(vstart < maplen)
+          return 0xffffffffffffffff;
+
+        start = PGROUNDDOWN(vstart - maplen);
+        conflict = 1;
+        break;
+      }
+    }
+
+    if(!conflict)
+      break;
+  }
+
+  // Fill in VMA.
+  v->used = 1;
+  v->addr = start;
+  v->len = len;
+  v->prot = prot;
+  v->flags = flags;
+  v->f = filedup(f);
+  v->offset = offset;
+
+  printf("MMAP CREATED: pid=%d, addr=%lx, len=%d\n",
+         p->pid, start, len);
+
+  return start;
+}
+
+uint64
+sys_munmap(void)
+{
+  uint64 addr;
+  int len;
+  
+  argaddr(0, &addr);
+  argint(1, &len);
+
+  struct proc *p = myproc();
+  struct vma *v = 0;
+  for(int i = 0; i < NVMA; i++){
+    if(p->vma[i].used && addr >= p->vma[i].addr && addr < p->vma[i].addr + p->vma[i].len){
+      v = &p->vma[i];
+      break;
+    }
+  }
+  if(!v)
+    return -1;
+
+  if(addr % PGSIZE != 0 || len % PGSIZE != 0)
+    return -1;
+
+    // ==================== 在这里加入调试打印 ====================
+printf("MUNMAP: pid=%d, addr=%p, len=%d, v->addr=%p, v->len=%d\n", 
+         p->pid, (void*)addr, len, (void*)v->addr, (int)v->len);
+  // ==========================================================
+  // ========== 【核心修改】只写回即将被 unmap 的 [addr, addr + len) 区域 ==========
+  if((v->flags & MAP_SHARED) && (v->prot & PROT_WRITE) && v->f){
+    begin_op();
+    ilock(v->f->ip);
+
+    uint64 end = addr + len;
+    for(uint64 va = addr; va < end; va += PGSIZE){
+      pte_t *pte = walk(p->pagetable, va, 0);
+      if(pte && (*pte & PTE_V)){
+        uint64 pa = PTE2PA(*pte);
+        // 计算该页在文件中的真实偏移量
+    uint64 foff = v->offset + (va - v->addr);
+        int n = (end - va < PGSIZE) ? (end - va) : PGSIZE;
+        
+        // 【核心修改】：精准控制文件大小与写回
+        if (foff < v->f->ip->size) {
+            if (foff + n > v->f->ip->size) {
+                n = v->f->ip->size - foff;
+            }
+        } else {
+            // 如果超出了当前文件大小（例如向文件末尾追加写入），自动扩大文件大小
+            if (foff + n > v->f->ip->size) {
+                v->f->ip->size = foff + n;
+                iupdate(v->f->ip);
+            }
+        }
+
+        // 打印调试信息
+        char *content = (char *)pa;
+        printf("WRITEBACK CONTENT: first char=%c (ascii=%d) at foff=%p\n", content[0], content[0], (void*)foff);
+        
+        int w_ret = writei(v->f->ip, 0, pa, foff, n);
+        printf("DEBUG WRITEBACK: va=%p, foff=%p, n=%d, writei_ret=%d\n", (void*)va, (void*)foff, n, w_ret);
+      }
+    }
+
+    iunlock(v->f->ip);
+    end_op();
+  }
+
+  // 解除页表映射
+  int npages = len / PGSIZE;
+  uvmunmap(p->pagetable, addr, npages, 1);
+
+  // 维护 VMA 结构
+  if(addr == v->addr && len >= v->len){
+    fileclose(v->f);
+    v->used = 0;
+  } else if(addr == v->addr){
+    v->offset += len;
+    v->addr += len;
+    v->len -= len;
+  } else if(addr + len == v->addr + v->len){
+    v->len -= len;
+  } else {
+    // 如果是从中间切开（虽然测试一般不测，但写上更严谨）
+    // xv6 lab 通常不要求完美中间切开，可以暂不处理或报错
+    v->len = addr - v->addr;
+  }
+
+  return 0;
+}
+
+// 将指定 VMA 的脏页面写回文件并释放资源
+void
+vma_deregister(struct proc *p, struct vma *v)
+{
+  if(v->flags & MAP_SHARED){
+    for(uint64 va = v->addr; va < v->addr + v->len; va += PGSIZE){
+      pte_t *pte = walk(p->pagetable, va, 0);
+      if(pte && (*pte & PTE_V)){
+        uint64 pa = PTE2PA(*pte);
+        uint64 foff = va - v->addr;
+        int n = (v->addr + v->len - va < PGSIZE) ? (v->addr + v->len - va) : PGSIZE;
+     // ===== 关键修改：必须包裹在事务中 =====
+        begin_op();
+        ilock(v->f->ip);
+        writei(v->f->ip, 1, pa, foff, n);
+        iunlock(v->f->ip);
+        end_op();
+        // ===================================
+      }
+    }
+  }
+  uvmunmap(p->pagetable, v->addr, v->len / PGSIZE, 1);
+  fileclose(v->f);
+  v->used = 0;
 }

@@ -6,6 +6,8 @@
 #include "proc.h"
 #include "defs.h"
 
+#include "fcntl.h"
+
 struct spinlock tickslock;
 uint ticks;
 
@@ -44,36 +46,124 @@ usertrap(void)
 
   // send interrupts and exceptions to kerneltrap(),
   // since we're now in the kernel.
-  w_stvec((uint64)kernelvec);  //DOC: kernelvec
+  w_stvec((uint64)kernelvec);
 
   struct proc *p = myproc();
-  
+
   // save user program counter.
   p->trapframe->epc = r_sepc();
-  
+
   if(r_scause() == 8){
     // system call
-
     if(killed(p))
       kexit(-1);
 
-    // sepc points to the ecall instruction,
-    // but we want to return to the next instruction.
+    // return to the instruction after ecall.
     p->trapframe->epc += 4;
 
-    // an interrupt will change sepc, scause, and sstatus,
-    // so enable only now that we're done with those registers.
     intr_on();
 
     syscall();
+
   } else if((which_dev = devintr()) != 0){
     // ok
-  } else if((r_scause() == 15 || r_scause() == 13) &&
-            vmfault(p->pagetable, r_stval(), (r_scause() == 13)? 1 : 0) != 0) {
-    // page fault on lazily-allocated page
+
+  } else if(r_scause() == 15 || r_scause() == 13){
+    /*
+     * Page fault:
+     *
+     * scause == 13 : Load page fault
+     * scause == 15 : Store/AMO page fault
+     */
+
+    uint64 va = r_stval();
+    uint64 faultva = PGROUNDDOWN(va);
+
+    printf("TRAP: scause=%lx, va=%lx, stval=%lx\n",
+           r_scause(), va, r_stval());
+
+    /*
+     * First check whether the faulting address belongs
+     * to one of this process's mmap VMAs.
+     */
+    struct vma *v = 0;
+
+    for(int i = 0; i < NVMA; i++){
+      if(p->vma[i].used &&
+         faultva >= p->vma[i].addr &&
+         faultva < p->vma[i].addr + p->vma[i].len){
+        v = &p->vma[i];
+        break;
+      }
+    }
+
+    if(v){
+      /*
+       * This is an mmap fault.
+       */
+      printf("FOUND VMA for fault va=0x%lx (pagured=0x%lx)\n",
+             va, faultva);
+
+      /*
+       * Check mmap protection before handling lazy allocation.
+       *
+       * Load fault requires PROT_READ.
+       * Store fault requires PROT_WRITE.
+       */
+      if(r_scause() == 13 && !(v->prot & PROT_READ)){
+        printf("READ PROTECTION FAULT: pid=%d va=0x%lx\n",
+               p->pid, faultva);
+        setkilled(p);
+      }
+      else if(r_scause() == 15 && !(v->prot & PROT_WRITE)){
+        printf("WRITE PROTECTION FAULT: pid=%d va=0x%lx\n",
+               p->pid, faultva);
+        setkilled(p);
+      }
+      else {
+        /*
+         * Valid mmap access: handle the lazy mmap page fault.
+         */
+        if(handle_mmap_fault(va) < 0){
+          printf("usertrap(): mmap fault failed "
+                 "pid=%d sepc=0x%lx stval=0x%lx\n",
+                 p->pid, r_sepc(), va);
+          setkilled(p);
+        }
+      }
+
+    } else {
+      /*
+       * This is NOT an mmap fault.
+       *
+       * It may be a normal xv6 lazy allocation fault caused
+       * by sbrk(SBRK_LAZY). Let vmfault() handle it.
+       */
+      uint64 pa = vmfault(p->pagetable, faultva,
+                          r_scause() == 13);
+
+      if(pa == 0){
+        /*
+         * vmfault() failed, so this really is an invalid
+         * memory access.
+         */
+        printf("vmfault failed: pid=%d va=0x%lx\n",
+               p->pid, faultva);
+        setkilled(p);
+      } else {
+        /*
+         * vmfault() allocated/mapped the page successfully.
+         */
+        printf("NORMAL LAZY FAULT HANDLED: pid=%d va=0x%lx\n",
+               p->pid, faultva);
+      }
+    }
+
   } else {
-    printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
-    printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
+    printf("usertrap(): unexpected scause 0x%lx pid=%d\n",
+           r_scause(), p->pid);
+    printf("            sepc=0x%lx stval=0x%lx\n",
+           r_sepc(), r_stval());
     setkilled(p);
   }
 
@@ -89,10 +179,8 @@ usertrap(void)
   // the user page table to switch to, for trampoline.S
   uint64 satp = MAKE_SATP(p->pagetable);
 
-  // return to trampoline.S; satp value in a0.
   return satp;
 }
-
 //
 // set up trapframe and control registers for a return to user space
 //
