@@ -49,65 +49,49 @@ fsinit(int dev) {
 
 
 
+static void
+bzero(int dev, int bno)
+{
+  struct buf *bp;
+
+  bp = bread(dev, bno);
+  memset(bp->data, 0, BSIZE);
+  log_write(bp);
+  brelse(bp);
+}
+
 static uint
 balloc(uint dev)
 {
   int b, bi, m;
   struct buf *bp;
-  // 静态提示变量：精确记录下一个可能存在空闲块的位置
-  static uint hint_b = 0;
-  static int hint_bi = 0;
 
   bp = 0;
-  // 1. 从 hint_b 开始向后扫描到文件系统末尾
-  for(b = hint_b; b < sb.size; b += BPB){
-    bp = bread(dev, BBLOCK(b, sb));
-    for(bi = (b == hint_b ? hint_bi : 0); bi < BPB && b + bi < sb.size; bi++){
-      m = 1 << (bi % 8);
-      if((bp->data[bi/8] & m) == 0){  // 找到空闲块
-        bp->data[bi/8] |= m;  // 标记为已使用
-        log_write(bp);
-        brelse(bp);
-        
-        // 更新 hint：如果当前位图块满了，hint_b 直接推进到下一个块
-        hint_b = b;
-        hint_bi = bi + 1;
-        if(hint_bi >= BPB){
-          hint_b = b + BPB;
-          hint_bi = 0;
-        }
-        return b + bi;
-      }
-    }
-    brelse(bp);
-  }
 
-  // 2. 如果后面找完了，从头（块 0）回绕扫描到 original hint_b
-  for(b = 0; b < hint_b; b += BPB){
+  for(b = 0; b < sb.size; b += BPB){
     bp = bread(dev, BBLOCK(b, sb));
+
     for(bi = 0; bi < BPB && b + bi < sb.size; bi++){
       m = 1 << (bi % 8);
+
       if((bp->data[bi/8] & m) == 0){
         bp->data[bi/8] |= m;
         log_write(bp);
         brelse(bp);
-        
-        hint_b = b;
-        hint_bi = bi + 1;
-        if(hint_bi >= BPB){
-          hint_b = b + BPB;
-          hint_bi = 0;
-        }
+
+        bzero(dev, b + bi);
+
         return b + bi;
       }
     }
+
     brelse(bp);
   }
 
   printf("balloc: out of blocks\n");
   return 0;
 }
- 
+
 // Free a disk block.
 static void
 bfree(int dev, uint b)
